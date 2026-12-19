@@ -3,7 +3,9 @@
 from pathlib import Path
 
 
-def convert_pdf(pdf_path: Path, max_pages: int | None = None):
+def convert_pdf(
+    pdf_path: Path, max_pages: int | None = None, *, page_limit: int | None = None
+):
     # Import here so unit tests of metadata handling do not load PDF models.
     from docling.document_converter import DocumentConverter
 
@@ -17,5 +19,9 @@ def convert_pdf(pdf_path: Path, max_pages: int | None = None):
 
     converter = DocumentConverter()
     options = {"page_range": (1, max_pages)} if max_pages else {}
+    if page_limit is not None:
+        options["max_num_pages"] = page_limit
     result = converter.convert(str(pdf_path), **options)
+    if page_limit is not None and result.status.value.lower() != "success":
+        raise ValueError("Incomplete PDF conversion")
     return result.document

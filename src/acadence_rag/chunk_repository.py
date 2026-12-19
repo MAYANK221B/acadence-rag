@@ -1,6 +1,8 @@
 """Replace the PostgreSQL chunk snapshot for a single resource."""
 
 from collections.abc import Iterable
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -9,13 +11,63 @@ from acadence_rag.embeddings.chunks import EmbeddedChunk
 from acadence_rag.ingestion.models import ChunkRecord
 
 
+@dataclass(frozen=True)
+class Claim:
+    resource_id: int
+    offering_id: int
+    version: int
+    sha256: str | None
+
+
+class IngestionConflict(RuntimeError):
+    """The resource is missing, busy, expired or owned by a newer worker."""
+
+
+@contextmanager
+def ingestion(resource_id: int, offering_id: int, *, storage_key: str | None = None):
+    """Acquire before parsing. A crashed process loses its claim after one hour."""
+    with db.connect() as conn:
+        row = conn.execute(
+            """
+            UPDATE public.resources SET ingestion_version = ingestion_version + 1,
+                processing_status = 'PROCESSING', updated_at = now(),
+                lease_until = clock_timestamp() + interval '1 hour'
+            WHERE resource_id = %s AND offering_id = %s
+              AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+              AND (%s::text IS NULL OR (storage_key = %s AND sha256 IS NOT NULL
+                   AND processing_status IN ('PENDING', 'PROCESSING')))
+            RETURNING ingestion_version, sha256
+            """,
+            (resource_id, offering_id, storage_key, storage_key),
+        ).fetchone()
+        if row is None:
+            raise IngestionConflict(
+                "Missing resource, wrong offering or active ingestion"
+            )
+    claim = Claim(resource_id, offering_id, *row)
+    try:
+        yield claim
+    finally:
+        # A committed snapshot or a successor's lease must never be marked failed.
+        with db.connect() as conn:
+            conn.execute(
+                """
+                UPDATE public.resources SET processing_status = 'FAILED',
+                    lease_until = NULL, updated_at = now()
+                WHERE resource_id = %s AND offering_id = %s
+                  AND ingestion_version = %s AND processing_status = 'PROCESSING'
+                """,
+                (resource_id, offering_id, claim.version),
+            )
+
+
 def replace_resource_chunks(
-    resource_id: int,
-    offering_id: int,
+    claim: Claim,
     records: Iterable[ChunkRecord],
     embedded_chunks: Iterable[EmbeddedChunk],
 ) -> None:
     """Atomically replace a resource's chunks, including an empty snapshot."""
+    resource_id, offering_id = claim.resource_id, claim.offering_id
     records = list(records)
     by_id = {record.chunk_id: record for record in records}
     if len(by_id) != len(records):
@@ -49,16 +101,19 @@ def replace_resource_chunks(
         raise ValueError("Every ready chunk must have an embedding")
 
     with db.connect() as connection, connection.cursor() as cursor:
-        # Lock the resource even when it has no chunks so replacements serialize.
+        # Fence stale workers and commit READY in the same transaction as the rows.
         cursor.execute(
             """
-            SELECT offering_id FROM public.resources
-            WHERE resource_id = %s FOR NO KEY UPDATE
+            UPDATE public.resources SET processing_status = 'READY',
+                lease_until = NULL, updated_at = now()
+            WHERE resource_id = %s AND offering_id = %s AND ingestion_version = %s
+              AND processing_status = 'PROCESSING' AND lease_until > clock_timestamp()
+              AND sha256 IS NOT DISTINCT FROM %s
             """,
-            (resource_id,),
+            (resource_id, offering_id, claim.version, claim.sha256),
         )
-        if cursor.fetchone() != (offering_id,):
-            raise ValueError("Resource does not exist in the specified offering")
+        if cursor.rowcount != 1:
+            raise IngestionConflict("Expired or superseded ingestion")
 
         cursor.execute(
             "DELETE FROM public.document_chunks WHERE resource_id = %s",
@@ -86,7 +141,9 @@ def replace_resource_chunks(
                     record.headings,
                     record.page_numbers,
                     record.source_refs,
-                    record.processing_status,
+                    "embedded"
+                    if record.chunk_id in vectors
+                    else record.processing_status,
                     vectors.get(record.chunk_id),
                 )
                 for record in records
